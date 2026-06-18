@@ -298,7 +298,8 @@ var categorySchema = object({
 var categorySchemaDefaults = categorySchema.parse({});
 var exclusiveConfigSchema = object({
 	/**
-	* The template to use for each merged change.
+	* The template to use for each merged change. Supports `$BUMP_SYMBOL` to
+	* identify changes that explicitly contribute a configured version increment.
 	*/
 	"change-template": string().optional().default("* $TITLE (#$NUMBER) @$AUTHOR"),
 	/**
@@ -1909,26 +1910,115 @@ var renderTemplate = (params) => {
 	return input;
 };
 //#endregion
-//#region src/actions/drafter/lib/build-release-payload/pull-request-to-string.ts
-var pullRequestToString = (params) => params.pullRequests.map((pullRequest) => {
-	let pullAuthor = "ghost";
-	if (pullRequest.author) pullAuthor = pullRequest.author.__typename && pullRequest.author.__typename === "Bot" ? `[${pullRequest.author.login}[bot]](${pullRequest.author.url})` : pullRequest.author.login;
-	return renderTemplate({
-		template: params.config["change-template"],
-		object: {
-			$TITLE: escapeTitle({
-				title: pullRequest.title,
-				escapes: params.config["change-title-escapes"]
-			}),
-			$NUMBER: pullRequest.number.toString(),
-			$AUTHOR: pullAuthor,
-			$BODY: pullRequest.body,
-			$URL: pullRequest.url,
-			$BASE_REF_NAME: pullRequest.baseRefName,
-			$HEAD_REF_NAME: pullRequest.headRefName
+//#region src/actions/drafter/lib/build-release-payload/resolve-version-increment.ts
+var priorityMap = {
+	patch: 1,
+	minor: 2,
+	major: 3
+};
+var getVersionIncrement = (priority) => Object.entries(priorityMap).find(([, configuredPriority]) => configuredPriority === priority)?.[0];
+var getPullRequestPriority = (params) => {
+	const { pullRequest, categories } = params;
+	let highestPriority;
+	for (const category of categories) {
+		if (category.when.length === 0 || !matchesCategory(category, pullRequest)) continue;
+		highestPriority = Math.max(highestPriority ?? 0, priorityMap[category["semver-increment"]]);
+		if (category.exclusive) break;
+	}
+	return highestPriority;
+};
+/**
+* Returns the highest explicitly configured version increment contributed by a
+* pull request. Empty `when` fallback categories are intentionally ignored
+* because they do not identify a specific change as the reason for a bump.
+*/
+var resolvePullRequestVersionIncrement = (params) => {
+	const { pullRequest, config } = params;
+	if (filterPullRequestsByPreCategories([pullRequest], config.categories).length === 0) return;
+	return getVersionIncrement(Math.max(getPullRequestPriority({
+		pullRequest,
+		categories: getChangelogCategories(config.categories)
+	}) ?? 0, getPullRequestPriority({
+		pullRequest,
+		categories: getVersionResolverCategories(config.categories)
+	}) ?? 0));
+};
+var getHighestPriority = (params) => {
+	const { pullRequests, categories, emptyWhenBehavior } = params;
+	const emptyWhenCategory = categories.find((category) => category.when.length === 0);
+	const matchedPullRequests = /* @__PURE__ */ new Set();
+	let highestPriority;
+	let remainingPullRequests = [...pullRequests];
+	for (const category of categories) {
+		if (category.when.length === 0) continue;
+		const matchingPullRequests = remainingPullRequests.filter((pullRequest) => matchesCategory(category, pullRequest));
+		if (matchingPullRequests.length === 0) continue;
+		highestPriority = Math.max(highestPriority ?? 0, priorityMap[category["semver-increment"]]);
+		for (const pullRequest of matchingPullRequests) matchedPullRequests.add(pullRequest);
+		if (category.exclusive) {
+			const matchedPullRequestsSet = new Set(matchingPullRequests);
+			remainingPullRequests = remainingPullRequests.filter((pullRequest) => !matchedPullRequestsSet.has(pullRequest));
 		}
+	}
+	if (!emptyWhenCategory) return highestPriority;
+	if (emptyWhenBehavior === "fallback") return highestPriority ?? priorityMap[emptyWhenCategory["semver-increment"]];
+	if (!pullRequests.some((pullRequest) => !matchedPullRequests.has(pullRequest))) return highestPriority;
+	return Math.max(highestPriority ?? 0, priorityMap[emptyWhenCategory["semver-increment"]]);
+};
+var resolveVersionKeyIncrement = (params) => {
+	const { pullRequests, config } = params;
+	const filteredPullRequests = filterPullRequestsByPreCategories(pullRequests, config.categories);
+	const changelogPriority = getHighestPriority({
+		pullRequests: filteredPullRequests,
+		categories: getChangelogCategories(config.categories),
+		emptyWhenBehavior: "uncategorized"
 	});
-}).join("\n");
+	const versionResolverPriority = getHighestPriority({
+		pullRequests: filteredPullRequests,
+		categories: getVersionResolverCategories(config.categories),
+		emptyWhenBehavior: "fallback"
+	}) ?? priorityMap.patch;
+	const versionKey = getVersionIncrement(Math.max(changelogPriority ?? 0, versionResolverPriority));
+	debug(`versionKey: ${versionKey}`);
+	let versionKeyIncrement = versionKey;
+	if (config.prerelease && config["prerelease-identifier"]) versionKeyIncrement = `pre${versionKeyIncrement}`;
+	info(`Version increment: ${versionKeyIncrement}${!versionKey ? " (default)" : ""}`);
+	return versionKeyIncrement;
+};
+//#endregion
+//#region src/actions/drafter/lib/build-release-payload/pull-request-to-string.ts
+var bumpSymbols = {
+	major: "▲",
+	minor: "▴",
+	patch: "•"
+};
+var pullRequestToString = (params) => {
+	const shouldResolveBumpSymbol = params.config["change-template"].includes("$BUMP_SYMBOL");
+	return params.pullRequests.map((pullRequest) => {
+		let pullAuthor = "ghost";
+		if (pullRequest.author) pullAuthor = pullRequest.author.__typename && pullRequest.author.__typename === "Bot" ? `[${pullRequest.author.login}[bot]](${pullRequest.author.url})` : pullRequest.author.login;
+		const versionIncrement = shouldResolveBumpSymbol ? resolvePullRequestVersionIncrement({
+			pullRequest,
+			config: params.config
+		}) : void 0;
+		return renderTemplate({
+			template: params.config["change-template"],
+			object: {
+				$TITLE: escapeTitle({
+					title: pullRequest.title,
+					escapes: params.config["change-title-escapes"]
+				}),
+				$NUMBER: pullRequest.number.toString(),
+				$AUTHOR: pullAuthor,
+				$BODY: pullRequest.body,
+				$URL: pullRequest.url,
+				$BASE_REF_NAME: pullRequest.baseRefName,
+				$HEAD_REF_NAME: pullRequest.headRefName,
+				$BUMP_SYMBOL: versionIncrement ? bumpSymbols[versionIncrement] : ""
+			}
+		});
+	}).join("\n");
+};
 var escapeTitle = (params) => params.title.replace(new RegExp(`[${escapeStringRegexp(params.escapes || "")}]|\`.*?\``, "g"), (match) => {
 	if (match.length > 1) return match;
 	if (match === "@" || match === "#") return `${match}<!---->`;
@@ -2252,56 +2342,6 @@ var renderTagName = (params) => {
 	});
 	debug(`tag: ${tagName}`);
 	return tagName;
-};
-//#endregion
-//#region src/actions/drafter/lib/build-release-payload/resolve-version-increment.ts
-var priorityMap = {
-	patch: 1,
-	minor: 2,
-	major: 3
-};
-var getHighestPriority = (params) => {
-	const { pullRequests, categories, emptyWhenBehavior } = params;
-	const emptyWhenCategory = categories.find((category) => category.when.length === 0);
-	const matchedPullRequests = /* @__PURE__ */ new Set();
-	let highestPriority;
-	let remainingPullRequests = [...pullRequests];
-	for (const category of categories) {
-		if (category.when.length === 0) continue;
-		const matchingPullRequests = remainingPullRequests.filter((pullRequest) => matchesCategory(category, pullRequest));
-		if (matchingPullRequests.length === 0) continue;
-		highestPriority = Math.max(highestPriority ?? 0, priorityMap[category["semver-increment"]]);
-		for (const pullRequest of matchingPullRequests) matchedPullRequests.add(pullRequest);
-		if (category.exclusive) {
-			const matchedPullRequestsSet = new Set(matchingPullRequests);
-			remainingPullRequests = remainingPullRequests.filter((pullRequest) => !matchedPullRequestsSet.has(pullRequest));
-		}
-	}
-	if (!emptyWhenCategory) return highestPriority;
-	if (emptyWhenBehavior === "fallback") return highestPriority ?? priorityMap[emptyWhenCategory["semver-increment"]];
-	if (!pullRequests.some((pullRequest) => !matchedPullRequests.has(pullRequest))) return highestPriority;
-	return Math.max(highestPriority ?? 0, priorityMap[emptyWhenCategory["semver-increment"]]);
-};
-var resolveVersionKeyIncrement = (params) => {
-	const { pullRequests, config } = params;
-	const filteredPullRequests = filterPullRequestsByPreCategories(pullRequests, config.categories);
-	const changelogPriority = getHighestPriority({
-		pullRequests: filteredPullRequests,
-		categories: getChangelogCategories(config.categories),
-		emptyWhenBehavior: "uncategorized"
-	});
-	const versionResolverPriority = getHighestPriority({
-		pullRequests: filteredPullRequests,
-		categories: getVersionResolverCategories(config.categories),
-		emptyWhenBehavior: "fallback"
-	}) ?? priorityMap.patch;
-	const resolvedPriority = Math.max(changelogPriority ?? 0, versionResolverPriority);
-	const versionKey = Object.entries(priorityMap).find(([, priority]) => priority === resolvedPriority)?.[0];
-	debug(`versionKey: ${versionKey}`);
-	let versionKeyIncrement = versionKey;
-	if (config.prerelease && config["prerelease-identifier"]) versionKeyIncrement = `pre${versionKeyIncrement}`;
-	info(`Version increment: ${versionKeyIncrement}${!versionKey ? " (default)" : ""}`);
-	return versionKeyIncrement;
 };
 //#endregion
 //#region src/actions/drafter/lib/build-release-payload/sort-pull-requests.ts
