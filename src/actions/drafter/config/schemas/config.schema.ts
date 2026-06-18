@@ -217,7 +217,8 @@ export type CategoryConfig = z.input<typeof categorySchema>
 
 export const exclusiveConfigSchema = object({
   /**
-   * The template to use for each merged change.
+   * The template to use for each merged change. Supports `$BUMP_SYMBOL` to
+   * identify changes that explicitly contribute a configured version increment.
    */
   'change-template': string()
     .optional()

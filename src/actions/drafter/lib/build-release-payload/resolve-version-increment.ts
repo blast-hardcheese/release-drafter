@@ -15,14 +15,79 @@ const priorityMap = {
   major: 3,
 } as const
 type Priority = number
+type VersionIncrement = keyof typeof priorityMap
 
 type PullRequest = Awaited<
   ReturnType<typeof findPullRequests>
 >['pullRequests'][number]
 type IncrementCategory = Extract<
   ParsedConfig['categories'][number],
-  { 'semver-increment': keyof typeof priorityMap }
+  { 'semver-increment': VersionIncrement }
 >
+
+const getVersionIncrement = (
+  priority: Priority,
+): VersionIncrement | undefined =>
+  Object.entries(priorityMap).find(
+    ([, configuredPriority]) => configuredPriority === priority,
+  )?.[0] as VersionIncrement | undefined
+
+const getPullRequestPriority = (params: {
+  pullRequest: PullRequest
+  categories: IncrementCategory[]
+}) => {
+  const { pullRequest, categories } = params
+  let highestPriority: Priority | undefined
+
+  for (const category of categories) {
+    if (category.when.length === 0 || !matchesCategory(category, pullRequest)) {
+      continue
+    }
+
+    highestPriority = Math.max(
+      highestPriority ?? 0,
+      priorityMap[category['semver-increment']],
+    )
+
+    if (category.exclusive) {
+      break
+    }
+  }
+
+  return highestPriority
+}
+
+/**
+ * Returns the highest explicitly configured version increment contributed by a
+ * pull request. Empty `when` fallback categories are intentionally ignored
+ * because they do not identify a specific change as the reason for a bump.
+ */
+export const resolvePullRequestVersionIncrement = (params: {
+  pullRequest: PullRequest
+  config: Pick<ParsedConfig, 'categories'>
+}): VersionIncrement | undefined => {
+  const { pullRequest, config } = params
+
+  if (
+    filterPullRequestsByPreCategories([pullRequest], config.categories)
+      .length === 0
+  ) {
+    return undefined
+  }
+
+  const priority = Math.max(
+    getPullRequestPriority({
+      pullRequest,
+      categories: getChangelogCategories(config.categories),
+    }) ?? 0,
+    getPullRequestPriority({
+      pullRequest,
+      categories: getVersionResolverCategories(config.categories),
+    }) ?? 0,
+  )
+
+  return getVersionIncrement(priority)
+}
 
 const getHighestPriority = (params: {
   pullRequests: PullRequest[]
@@ -120,9 +185,7 @@ export const resolveVersionKeyIncrement = (params: {
     changelogPriority ?? 0,
     versionResolverPriority,
   )
-  const versionKey = Object.entries(priorityMap).find(
-    ([, priority]) => priority === resolvedPriority,
-  )?.[0] as keyof typeof priorityMap
+  const versionKey = getVersionIncrement(resolvedPriority) as VersionIncrement
 
   core.debug(`versionKey: ${versionKey}`)
 

@@ -43,6 +43,55 @@ describe('generate changelog', () => {
     `)
   })
 
+  it('renders bump symbols for explicitly matched version increments', () => {
+    const bumpConfig = mergeInputAndConfig({
+      config: configSchema.parse({
+        template: '$CHANGES',
+        references: ['master'],
+        'change-template': '* $BUMP_SYMBOL $TITLE (#$NUMBER)',
+        categories: [
+          {
+            type: 'version-resolver',
+            'semver-increment': 'major',
+            when: { label: 'bug' },
+          },
+          {
+            type: 'version-resolver',
+            'semver-increment': 'minor',
+            when: { label: 'feature' },
+          },
+          {
+            type: 'version-resolver',
+            'semver-increment': 'patch',
+            when: { label: 'bugfix' },
+          },
+          {
+            type: 'version-resolver',
+            'semver-increment': 'patch',
+          },
+        ],
+      }),
+      input: actionInputSchema.parse({ token: 'test' }),
+    })
+
+    const changelog = generateChangeLog({
+      config: bumpConfig,
+      pullRequests: [
+        pullRequests[0],
+        pullRequests[1],
+        pullRequests[6],
+        pullRequests[8],
+      ],
+    })
+
+    expect(changelog).toMatchInlineSnapshot(`
+      "* ▲ A1 (#1)
+      * ▴ B2 (#2)
+      * • Rename __confgs\\confg.yml to __configs\\config.yml (#7)
+      *  Bump golang.org/x/crypto from 0.14.0 to 0.17.0 in /examples (#0)"
+    `)
+  })
+
   it('escapes titles with \\s correctly', () => {
     const changelog = generateChangeLog({
       config: { ...config, 'change-title-escapes': '\\' },

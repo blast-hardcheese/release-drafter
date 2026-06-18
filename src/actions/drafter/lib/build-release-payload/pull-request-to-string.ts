@@ -1,15 +1,28 @@
 import regexEscape from 'escape-string-regexp'
-import type { Config } from '../../config/index.ts'
+import type { ParsedConfig } from '../../config/index.ts'
 import type { findPullRequests } from '../find-pull-requests/index.ts'
 import { renderTemplate } from './render-template/index.ts'
+import { resolvePullRequestVersionIncrement } from './resolve-version-increment.ts'
 
 type Pr = Awaited<ReturnType<typeof findPullRequests>>['pullRequests'][number]
 
+const bumpSymbols = {
+  major: '▲',
+  minor: '▴',
+  patch: '•',
+} as const
+
 export const pullRequestToString = (params: {
   pullRequests: Pr[]
-  config: Pick<Config, 'change-template' | 'change-title-escapes'>
-}) =>
-  params.pullRequests
+  config: Pick<
+    ParsedConfig,
+    'categories' | 'change-template' | 'change-title-escapes'
+  >
+}) => {
+  const shouldResolveBumpSymbol =
+    params.config['change-template'].includes('$BUMP_SYMBOL')
+
+  return params.pullRequests
     .map((pullRequest) => {
       let pullAuthor = 'ghost'
       if (pullRequest.author) {
@@ -19,6 +32,13 @@ export const pullRequestToString = (params: {
             ? `[${pullRequest.author.login}[bot]](${pullRequest.author.url})`
             : pullRequest.author.login
       }
+
+      const versionIncrement = shouldResolveBumpSymbol
+        ? resolvePullRequestVersionIncrement({
+            pullRequest,
+            config: params.config,
+          })
+        : undefined
 
       return renderTemplate({
         template: params.config['change-template'],
@@ -33,14 +53,16 @@ export const pullRequestToString = (params: {
           $URL: pullRequest.url,
           $BASE_REF_NAME: pullRequest.baseRefName,
           $HEAD_REF_NAME: pullRequest.headRefName,
+          $BUMP_SYMBOL: versionIncrement ? bumpSymbols[versionIncrement] : '',
         },
       })
     })
     .join('\n')
+}
 
 const escapeTitle = (params: {
   title: Pr['title']
-  escapes: Config['change-title-escapes']
+  escapes: ParsedConfig['change-title-escapes']
 }) =>
   // If config['change-title-escapes'] contains backticks, then they will be escaped along with content contained inside backticks
   // If not, the entire backtick block is matched so that it will become a markdown code block without escaping any of its content
